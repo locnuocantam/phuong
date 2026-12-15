@@ -34,6 +34,8 @@
     .status.info{display:block;background:#edf4fd;color:#245083}
     .hint{font-size:12px;color:#566274;margin-top:10px;line-height:1.55}
     .price{font-size:12px;color:#4a596b;display:block;margin-top:4px}
+    .code{min-width:130px}
+    .code:focus{outline:2px solid #8bbcff;border-color:#1769ca}
     .scan-toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
     .btn-camera{background:#e7f0ff;color:#174f9c}
     .camera-modal{display:none;position:fixed;inset:0;z-index:9999;background:#000a;padding:12px;align-items:center;justify-content:center}
@@ -154,3 +156,285 @@
 
     const code = tr.querySelector('.code');
     code.addEventListener('input', () => {
+      lookupStates.delete(tr);
+      tr.querySelector('.name').value = '';
+      tr.querySelector('.unit').value = '';
+      tr.querySelector('.price').textContent = '';
+      tr.querySelector('.name').placeholder = 'Tự điền theo mã';
+    });
+    code.addEventListener('blur', () => lookup(tr, false));
+    code.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        lookup(tr, true);
+      }
+    });
+
+    if (afterTr && afterTr.parentNode) {
+      afterTr.parentNode.insertBefore(tr, afterTr.nextSibling);
+    } else {
+      $('rows').appendChild(tr);
+    }
+    refreshIndexes();
+    if (focusInput) code.focus();
+    return tr;
+  }
+
+  async function lookup(tr, advanceAfterLookup, onComplete) {
+    const input = tr.querySelector('.code');
+    const ma = input.value.trim();
+    const name = tr.querySelector('.name');
+    const unit = tr.querySelector('.unit');
+    const price = tr.querySelector('.price');
+    if (!ma) return;
+
+    let state = lookupStates.get(tr);
+    if (state && state.code === ma && state.pending) {
+      if (advanceAfterLookup) state.advance = true;
+      return;
+    }
+    if (state && state.code === ma && state.done) {
+      if (advanceAfterLookup && state.found && !state.advanced) {
+        state.advanced = true;
+        addRow(tr);
+      }
+      return;
+    }
+
+    state = { code: ma, pending: true, done: false, found: false, advance: !!advanceAfterLookup, advanced: false };
+    lookupStates.set(tr, state);
+    name.value = '';
+    unit.value = '';
+    price.textContent = '';
+    name.placeholder = 'Đang tra cứu...';
+
+    try {
+      const p = await callApi('lookup', { ma });
+      if (input.value.trim() !== ma) return;
+      state.pending = false;
+      state.done = true;
+      state.found = !!p && !!p.ten;
+      if (state.found) {
+        input.value = p.ma || ma;
+        name.value = p.ten || '';
+        unit.value = p.dvt || '';
+        price.textContent = p.dangKhuyenMai
+          ? 'Giá: ' + p.giaHienThi + ' → KM: ' + p.giaKmHienThi
+          : 'Giá: ' + p.giaHienThi;
+        name.placeholder = '';
+        if (state.advance && !state.advanced) {
+          state.advanced = true;
+          state.nextRow = addRow(tr, typeof onComplete !== 'function');
+        }
+        if (typeof onComplete === 'function') onComplete(true, p, state.nextRow || null);
+      } else {
+        name.value = '';
+        unit.value = '';
+        name.placeholder = 'Chưa có trong danh mục';
+        price.textContent = 'Không tìm thấy mã - kiểm tra DANH_MUC';
+        if (state.advance) input.focus();
+        if (typeof onComplete === 'function') onComplete(false, null);
+      }
+    } catch (err) {
+      if (input.value.trim() !== ma) return;
+      state.pending = false;
+      state.done = true;
+      state.found = false;
+      name.placeholder = 'Lỗi tra cứu';
+      price.textContent = err.message || String(err);
+      if (state.advance) input.focus();
+      if (typeof onComplete === 'function') onComplete(false, null);
+    }
+  }
+
+  let cameraScanner = null, cameraBusy = false, cameraAwaitingClear = false, cameraTargetRow = null, cameraRunning = false;
+
+  async function startCameraScan() {
+    if (cameraRunning) return;
+    if (typeof Html5Qrcode === 'undefined') {
+      setStatus('Không tải được thư viện quét mã. Kiểm tra Internet rồi tải lại trang.', 'err');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('Trình duyệt không hỗ trợ camera hoặc chưa cấp quyền camera.', 'err');
+      return;
+    }
+    const lastRow = $('rows').querySelector('tr:last-child');
+    cameraTargetRow = lastRow || addRow();
+    if (!cameraTargetRow) return;
+
+    $('cameraModal').classList.add('show');
+    $('cameraHelp').textContent = 'Đang khởi động camera sau của điện thoại...';
+    cameraBusy = false;
+    cameraAwaitingClear = false;
+
+    const formats = [
+      Html5QrcodeSupportedFormats.QR_CODE,
+      Html5QrcodeSupportedFormats.EAN_13,
+      Html5QrcodeSupportedFormats.EAN_8,
+      Html5QrcodeSupportedFormats.UPC_A,
+      Html5QrcodeSupportedFormats.UPC_E,
+      Html5QrcodeSupportedFormats.CODE_128,
+      Html5QrcodeSupportedFormats.CODE_39,
+      Html5QrcodeSupportedFormats.ITF,
+      Html5QrcodeSupportedFormats.DATA_MATRIX,
+      Html5QrcodeSupportedFormats.PDF_417,
+      Html5QrcodeSupportedFormats.AZTEC
+    ];
+
+    cameraScanner = new Html5Qrcode('cameraReader', { formatsToSupport: formats });
+    try {
+      await cameraScanner.start(
+        { facingMode: 'environment' },
+        {
+          fps: 12,
+          qrbox: (w, h) => ({
+            width: Math.max(180, Math.min(Math.floor(w * 0.88), 420)),
+            height: Math.max(120, Math.min(Math.floor(h * 0.42), 220))
+          }),
+          aspectRatio: 1.0
+        },
+        decodedText => handleCameraDecoded(decodedText),
+        () => { if (cameraAwaitingClear) cameraAwaitingClear = false; }
+      );
+      cameraRunning = true;
+      $('cameraHelp').textContent = 'Camera đang hoạt động. Đưa mã vào khung hình; quét xong một sản phẩm sẽ tự tra cứu và chuyển sang chờ sản phẩm tiếp theo. Bấm “Kết thúc quét” khi hoàn tất.';
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      $('cameraHelp').textContent = 'Không mở được camera: ' + msg + '. Hãy cho phép Chrome sử dụng camera và thử lại.';
+      setStatus('Không mở được camera. Kiểm tra quyền Camera trên Chrome.', 'err');
+      cameraScanner = null;
+      cameraRunning = false;
+    }
+  }
+
+  function handleCameraDecoded(decodedText) {
+    if (cameraBusy || cameraAwaitingClear || !cameraRunning) return;
+    const ma = String(decodedText || '').trim();
+    if (!ma) return;
+    cameraBusy = true;
+    cameraAwaitingClear = true;
+    try { cameraScanner.pause(true); } catch (e) {}
+
+    let row = cameraTargetRow;
+    if (!row || !row.isConnected) row = $('rows').querySelector('tr:last-child');
+    if (!row) row = addRow();
+    if (!row) { stopCameraScan(); return; }
+
+    const input = row.querySelector('.code');
+    input.value = ma;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    $('cameraHelp').textContent = 'Đã đọc mã ' + ma + '. Đang tìm trong cột A của DANH_MUC...';
+
+    lookup(row, true, (found, product, nextRow) => {
+      if (found) {
+        cameraTargetRow = nextRow;
+        if (!cameraTargetRow) {
+          $('cameraHelp').textContent = 'Đã đạt giới hạn ' + maxRows + ' dòng. Camera sẽ kết thúc.';
+          setStatus('Đã đạt giới hạn số dòng của phiếu.', 'err');
+          stopCameraScan();
+          return;
+        }
+        $('cameraHelp').textContent = 'Đã nhận: ' + (product.ma || ma) + ' – ' + (product.ten || '') + '. Đưa mã tiếp theo vào camera.';
+        setStatus('Đã nhận sản phẩm ' + (product.ma || ma) + '. Tiếp tục quét sản phẩm kế tiếp.', 'ok');
+      } else {
+        cameraTargetRow = row;
+        $('cameraHelp').textContent = 'Không tìm thấy mã ' + ma + ' trong cột A DANH_MUC. Hãy đưa lại mã đúng hoặc kết thúc quét.';
+        setStatus('Không tìm thấy mã ' + ma + ' trong cột A của DANH_MUC.', 'err');
+      }
+      cameraBusy = false;
+      if (cameraRunning && cameraScanner) {
+        try { cameraScanner.resume(); } catch (e) {}
+      }
+    });
+  }
+
+  async function stopCameraScan() {
+    cameraRunning = false;
+    cameraBusy = false;
+    cameraAwaitingClear = false;
+    const scanner = cameraScanner;
+    cameraScanner = null;
+    if (scanner) {
+      try { if (scanner.isScanning) await scanner.stop(); } catch (e) {}
+      try { scanner.clear(); } catch (e) {}
+    }
+    $('cameraReader').innerHTML = '';
+    $('cameraModal').classList.remove('show');
+    cameraTargetRow = null;
+  }
+
+  async function initForm() {
+    setStatus('Đang tải danh sách quầy thuốc...', 'info');
+    try {
+      const conf = await callApi('init');
+      maxRows = conf.maxRows || 100;
+      maxLabels = conf.maxLabels || 420;
+      $('date').value = conf.date || '';
+      $('shop').innerHTML = '';
+      $('shop').appendChild(new Option('-- Chọn quầy thuốc --', ''));
+      (conf.shops || []).forEach(name => $('shop').appendChild(new Option(name, name)));
+      if (!(conf.shops || []).length) {
+        setStatus('Chưa có quầy thuốc. Người quản lý cần nhập danh sách vào QUAY_THUOC.', 'err');
+      } else {
+        $('status').style.display = 'none';
+      }
+      addRow();
+    } catch (err) {
+      setStatus(err.message || String(err), 'err');
+    }
+  }
+
+  async function submitForm() {
+    if (isBusy) return;
+    const shop = $('shop').value;
+    if (!shop) { setStatus('Hãy chọn quầy thuốc.', 'err'); return; }
+
+    const items = [];
+    let count = 0;
+    for (const [i, tr] of [...document.querySelectorAll('#rows tr')].entries()) {
+      const ma = tr.querySelector('.code').value.trim();
+      const qty = tr.querySelector('.qty').value.trim();
+      if (!ma) continue;
+      if (!/^[0-9]+$/.test(qty) || Number(qty) < 1) {
+        setStatus('Dòng ' + (i + 1) + ': số tem phải là số nguyên dương.', 'err');
+        return;
+      }
+      count += Number(qty);
+      items.push({ ma: ma, soTem: qty });
+    }
+    if (!items.length) { setStatus('Hãy nhập ít nhất một mã sản phẩm.', 'err'); return; }
+    if (count > maxLabels) {
+      setStatus('Tối đa ' + maxLabels + ' tem một lần gửi.', 'err');
+      return;
+    }
+
+    isBusy = true;
+    $('send').disabled = true;
+    $('add').disabled = true;
+    setStatus('Đang lưu yêu cầu, chưa tạo PDF. Không nhấn gửi lần nữa.', 'info');
+
+    try {
+      const result = await callApi('submit', { payload: { quay: shop, requestKey: requestKey, items: items } });
+      const box = document.createElement('div');
+      const msg = document.createElement('div');
+      msg.textContent = 'Đã lưu yêu cầu ' + result.requestId + ' của ' + result.quay +
+        ' (' + result.totalLabels + ' tem). Trạng thái: CHỜ TẠO PDF. Quản lý sẽ đồng bộ giá và in sau.';
+      box.appendChild(msg);
+      setStatus(box, 'ok');
+      requestKey = createRequestKey();
+      $('rows').innerHTML = '';
+      addRow();
+    } catch (err) {
+      setStatus('Gửi chưa thành công: ' + (err.message || String(err)), 'err');
+    } finally {
+      isBusy = false;
+      $('send').disabled = false;
+      $('add').disabled = false;
+    }
+  }
+
+  initForm();
+</script>
+</body>
+</html>
